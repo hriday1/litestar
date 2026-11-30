@@ -19,6 +19,8 @@ pytestmark = pytest.mark.benchmark
 
 @dataclass
 class ListNode:
+    """A dataclass with a recursive list field."""
+
     name: str
     parent: ListNode | None = None
     children: list[ListNode] | None = None
@@ -26,12 +28,16 @@ class ListNode:
 
 @dataclass
 class MappingNode:
+    """A dataclass with a recursive mapping field."""
+
     name: str
     parent: MappingNode | None = None
     children: dict[str, MappingNode] | None = None
 
 
 class StructNode(msgspec.Struct):
+    """A msgspec model with a recursive list field."""
+
     name: str
     parent: StructNode | None = None
     children: list[StructNode] | None = None
@@ -46,11 +52,13 @@ class StructNode(msgspec.Struct):
 def test_recursive_dto_cold_init(
     benchmark: BenchmarkFixture, depth: int, dto_base: type[AbstractDTO[Any]], model: type
 ) -> None:
+    """Time a fresh backend, then check that it can transfer a nested child."""
     dto = dto_base.__class_getitem__(Annotated[model, DTOConfig(max_nested_depth=depth)])
     field_definition = FieldDefinition.from_annotation(model)
     seen_model_names = DTOBackend._seen_model_names
 
     def setup() -> tuple[tuple[()], dict[str, object]]:
+        """Reset model name registration outside the timed interval."""
         DTOBackend._seen_model_names = set()
         return (), {}
 
@@ -67,6 +75,8 @@ def test_recursive_dto_cold_init(
         DTOBackend._seen_model_names = seen_model_names
 
     assert isinstance(backend, DTOBackend)
-    child = model(name="leaf")
-    children = {"item": child} if model is MappingNode else [child]
-    assert b'"name":"leaf"' in encode_json(backend.encode_data(model(name="root", children=children)))
+    if model is MappingNode:
+        root = MappingNode(name="root", children={"item": MappingNode(name="leaf")})
+    else:
+        root = model(name="root", children=[model(name="leaf")])
+    assert b'"name":"leaf"' in encode_json(backend.encode_data(root))
