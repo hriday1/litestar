@@ -41,10 +41,11 @@ from litestar.typing import FieldDefinition
 from litestar.utils import unique_name_for_scope
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Set
+    from collections.abc import Callable, Collection, Mapping, Set
 
     from litestar.connection import ASGIConnection
     from litestar.dto import AbstractDTO, RenameStrategy
+    from litestar.dto._codegen_backend import _CompiledFunctionsCache
     from litestar.types.serialization import LitestarEncodableType
 
 __all__ = ("DTOBackend",)
@@ -65,7 +66,7 @@ class CompositeTypeHandler(Protocol):
 class DTOBackend:
     __slots__ = (
         "_encode_data",
-        "_transfer_to_dict",
+        "_transfer_to_dict_fn",
         "_transfer_to_model_type",
         "annotation",
         "attribute_accessor",
@@ -127,18 +128,35 @@ class DTOBackend:
             field_definition = self.field_definition.inner_types[0]
 
         self.annotation = build_annotation_for_backend(model_type, field_definition, self.transfer_model_type)
-        self._transfer_to_dict = self._create_transfer_data_fn(
-            destination_type=dict,
-            field_definition=self.field_definition,
+        compiled_functions: _CompiledFunctionsCache = {}
+        self._transfer_to_dict_fn: Callable[[Any], Any] | None = (
+            self._create_transfer_data_fn(
+                destination_type=dict,
+                field_definition=self.field_definition,
+                compiled_functions=compiled_functions,
+            )
+            if self.dto_data_type is not None
+            else None
         )
         self._transfer_to_model_type = self._create_transfer_data_fn(
             destination_type=self.model_type,
             field_definition=self.field_definition,
+            compiled_functions=compiled_functions,
         )
         self._encode_data = self._create_transfer_data_fn(
             destination_type=self.transfer_model_type,
             field_definition=self.field_definition,
+            compiled_functions=compiled_functions,
         )
+
+    @property
+    def _transfer_to_dict(self) -> Callable[[Any], Any]:
+        if self._transfer_to_dict_fn is None:
+            self._transfer_to_dict_fn = self._create_transfer_data_fn(
+                destination_type=dict,
+                field_definition=self.field_definition,
+            )
+        return self._transfer_to_dict_fn
 
     def parse_model(
         self,
@@ -351,12 +369,14 @@ class DTOBackend:
         self,
         destination_type: type[Any],
         field_definition: FieldDefinition,
+        compiled_functions: _CompiledFunctionsCache | None = None,
     ) -> Any:
         """Create instance or iterable of instances of ``destination_type``.
 
         Args:
             destination_type: the model type received by the DTO on type narrowing.
             field_definition: the parsed type that represents the handler annotation for which the DTO is being applied.
+            compiled_functions: per-backend cache for reusable compiled helper functions.
 
         Returns:
             Data parsed into ``destination_type``.
@@ -367,6 +387,7 @@ class DTOBackend:
             is_data_field=self.is_data_field,
             field_definition=field_definition,
             attribute_accessor=self.attribute_accessor,
+            compiled_functions=compiled_functions,
         )
 
     def _get_handler_for_field_definition(self, field_definition: FieldDefinition) -> CompositeTypeHandler | None:

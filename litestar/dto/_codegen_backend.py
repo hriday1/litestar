@@ -6,35 +6,78 @@ back again, to bytes.
 
 from __future__ import annotations
 
+import itertools
 import linecache
 import re
 import secrets
-import textwrap
+import weakref
 from collections.abc import Callable, Generator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import (
     TYPE_CHECKING,
     Any,
     Protocol,
+    TypeAlias,
 )
 
 from msgspec import UNSET
 
 from litestar.dto._types import (
     CollectionType,
-    CompositeType,
     MappingType,
     SimpleType,
     TransferDTOFieldDefinition,
     TransferType,
     UnionType,
 )
-from litestar.utils.helpers import unique_name_for_scope
 
 if TYPE_CHECKING:
     from litestar.typing import FieldDefinition
 
 __all__ = ("TransferFunctionFactory",)
+
+_RE_INDEX_ACCESS = re.compile(r"\[['\"](\w+?)['\"]]")
+_fn_namespace = secrets.token_hex(8)
+_fn_counter = itertools.count()
+_CompiledFunctionsCache: TypeAlias = dict[Any, tuple[Any, Callable[[Any], Any]]]
+
+
+def _annotation_cache_key(annotation: Any) -> Any:
+    try:
+        hash(annotation)
+    except TypeError:
+        return ("unhashable", id(annotation))
+    return ("hashable", type(annotation), annotation)
+
+
+def _transfer_type_cache_key(transfer_type: TransferType) -> Any:
+    if isinstance(transfer_type, SimpleType):
+        return (
+            "simple",
+            _annotation_cache_key(transfer_type.field_definition.annotation),
+            id(transfer_type.nested_field_info) if transfer_type.nested_field_info is not None else None,
+        )
+    if isinstance(transfer_type, CollectionType):
+        return (
+            "collection",
+            _annotation_cache_key(transfer_type.field_definition.instantiable_origin),
+            transfer_type.has_nested,
+            _transfer_type_cache_key(transfer_type.inner_type),
+        )
+    if isinstance(transfer_type, MappingType):
+        return (
+            "mapping",
+            _annotation_cache_key(transfer_type.field_definition.instantiable_origin),
+            transfer_type.has_nested,
+            _transfer_type_cache_key(transfer_type.value_type),
+        )
+    if isinstance(transfer_type, UnionType):
+        return (
+            "union",
+            transfer_type.has_nested,
+            tuple(_transfer_type_cache_key(t) for t in transfer_type.inner_types),
+        )
+    return ("other", id(transfer_type))
 
 
 class FieldAccessManager(Protocol):
@@ -42,35 +85,66 @@ class FieldAccessManager(Protocol):
 
 
 class TransferFunctionFactory:
+    __slots__ = (
+        "_body_lines",
+        "_compiled_functions",
+        "_fn_locals",
+        "_global_ids",
+        "_indentation",
+        "_name_counters",
+        "attribute_accessor",
+        "attribute_accessor_name",
+        "is_data_field",
+        "names",
+        "nested_as_dict",
+    )
+
     def __init__(
         self,
         is_data_field: bool,
         nested_as_dict: bool,
         attribute_accessor: Callable[[object, str], Any],
+        compiled_functions: _CompiledFunctionsCache | None = None,
     ) -> None:
         self.attribute_accessor = attribute_accessor
         self.is_data_field = is_data_field
+        self._compiled_functions: _CompiledFunctionsCache = compiled_functions if compiled_functions is not None else {}
         self._fn_locals: dict[str, Any] = {
             "Mapping": Mapping,
             "UNSET": UNSET,
         }
+        self._global_ids: dict[int, str] = {
+            id(Mapping): "Mapping",
+            id(UNSET): "UNSET",
+        }
+        self._name_counters: dict[str, int] = {}
+        self.names: set[str] = set()
         if attribute_accessor is not getattr:
             self.attribute_accessor_name: str | None = self._add_to_fn_globals("__getattr_impl", attribute_accessor)
         else:
             self.attribute_accessor_name = None
         self._indentation = 1
-        self._body = ""
-        self.names: set[str] = set()
+        self._body_lines: list[str] = []
         self.nested_as_dict = nested_as_dict
-        self._re_index_access = re.compile(r"\[['\"](\w+?)['\"]]")
+
+    def _next_unique_name(self, prefix: str) -> str:
+        idx = self._name_counters.get(prefix, 0)
+        while (candidate := f"{prefix}_{idx}") in self.names or candidate in self._fn_locals:
+            idx += 1
+        self._name_counters[prefix] = idx + 1
+        return candidate
 
     def _add_to_fn_globals(self, name: str, value: Any) -> str:
-        unique_name = unique_name_for_scope(name, self._fn_locals)
+        obj_id = id(value)
+        if (existing := self._global_ids.get(obj_id)) is not None:
+            return existing
+        unique_name = self._next_unique_name(name)
         self._fn_locals[unique_name] = value
+        self._global_ids[obj_id] = unique_name
         return unique_name
 
     def _create_local_name(self, name: str) -> str:
-        unique_name = unique_name_for_scope(name, self.names)
+        unique_name = self._next_unique_name(name)
         self.names.add(unique_name)
         return unique_name
 
@@ -81,26 +155,29 @@ class TransferFunctionFactory:
         fn_name: str = "func",
     ) -> Callable[[Any], Any]:
         """Wrap the current body contents in a function definition and turn it into a callable object"""
-        source = f"def {fn_name}({source_value_name}):\n{self._body} return {return_value_name}"
+        body = "".join(self._body_lines)
+        source = f"def {fn_name}({source_value_name}):\n{body} return {return_value_name}"
         ctx: dict[str, Any] = {**self._fn_locals}
 
-        # add the function to linecache, to get better stacktraces when an error occurs
-        # otherwise, the traceback within the generated code will just point
-        # to '<string>'
-        file_name = f"dto_transfer_function_{secrets.token_hex(6)}"
+        # Keep filenames distinct if a module reload resets the counter while
+        # previously generated functions are still live.
+        file_name = f"dto_transfer_function_{_fn_namespace}_{next(_fn_counter)}"
+        code = compile(source, file_name, "exec")
+        exec(code, ctx)  # noqa: S102
+        fn: Callable[[Any], Any] = ctx[fn_name]
+
+        # Publish source for tracebacks only after compilation succeeds.
         linecache.cache[file_name] = (
             len(source),
             None,  # mtime: not applicable
             [line + "\n" for line in source.splitlines()],
             file_name,
         )
-        code = compile(source, file_name, "exec")
-        exec(code, ctx)  # noqa: S102
-
-        return ctx["func"]  # type: ignore[no-any-return]
+        weakref.finalize(fn, linecache.cache.pop, file_name, None)
+        return fn
 
     def _add_stmt(self, stmt: str) -> None:
-        self._body += textwrap.indent(stmt + "\n", " " * self._indentation)
+        self._body_lines.append(f"{' ' * self._indentation}{stmt}\n")
 
     @contextmanager
     def _start_block(self, expr: str | None = None) -> Generator[None, None, None]:
@@ -167,6 +244,51 @@ class TransferFunctionFactory:
             with self._try_except_pass("AttributeError"):
                 yield value_expr
 
+    def _get_or_create_transfer_instance_fn(
+        self,
+        field_definitions: tuple[TransferDTOFieldDefinition, ...],
+        destination_type: type[Any],
+        nested_as_dict: bool,
+    ) -> Callable[[Any], Any]:
+        cache_key = ("instance", id(field_definitions), id(destination_type), nested_as_dict, self.is_data_field)
+        if (cached := self._compiled_functions.get(cache_key)) is not None:
+            return cached[1]
+        fn = TransferFunctionFactory.create_transfer_instance_data(
+            field_definitions=field_definitions,
+            destination_type=destination_type,
+            is_data_field=self.is_data_field,
+            attribute_accessor=self.attribute_accessor,
+            nested_as_dict=nested_as_dict,
+            compiled_functions=self._compiled_functions,
+        )
+        self._compiled_functions[cache_key] = ((field_definitions, destination_type), fn)
+        return fn
+
+    def _get_or_create_transfer_type_fn(self, transfer_type: TransferType) -> Callable[[Any], Any]:
+        if isinstance(transfer_type, SimpleType) and transfer_type.nested_field_info is not None:
+            destination_type: type[Any] = (
+                transfer_type.field_definition.annotation
+                if self.is_data_field
+                else transfer_type.nested_field_info.model
+            )
+            return self._get_or_create_transfer_instance_fn(
+                field_definitions=transfer_type.nested_field_info.field_definitions,
+                destination_type=destination_type,
+                nested_as_dict=False,
+            )
+
+        cache_key = ("type", _transfer_type_cache_key(transfer_type), self.is_data_field)
+        if (cached := self._compiled_functions.get(cache_key)) is not None:
+            return cached[1]
+        fn = TransferFunctionFactory.create_transfer_type_data(
+            transfer_type=transfer_type,
+            is_data_field=self.is_data_field,
+            attribute_accessor=self.attribute_accessor,
+            compiled_functions=self._compiled_functions,
+        )
+        self._compiled_functions[cache_key] = (transfer_type, fn)
+        return fn
+
     @classmethod
     def create_transfer_instance_data(
         cls,
@@ -174,11 +296,28 @@ class TransferFunctionFactory:
         destination_type: type[Any],
         is_data_field: bool,
         attribute_accessor: Callable[[object, str], Any],
+        nested_as_dict: bool | None = None,
+        compiled_functions: _CompiledFunctionsCache | None = None,
     ) -> Callable[[Any], Any]:
+        resolved_nested_as_dict = destination_type is dict if nested_as_dict is None else nested_as_dict
+        if compiled_functions is not None:
+            cache_key = (
+                "instance",
+                id(field_definitions),
+                id(destination_type),
+                resolved_nested_as_dict,
+                is_data_field,
+            )
+            if (cached := compiled_functions.get(cache_key)) is not None:
+                return cached[1]
+        else:
+            cache_key = None
+
         factory = cls(
             is_data_field=is_data_field,
-            nested_as_dict=destination_type is dict,
+            nested_as_dict=resolved_nested_as_dict,
             attribute_accessor=attribute_accessor,
+            compiled_functions=compiled_functions,
         )
         tmp_return_type_name = factory._create_local_name("tmp_return_type")
         source_instance_name = factory._create_local_name("source_instance")
@@ -190,7 +329,10 @@ class TransferFunctionFactory:
             field_definitions=field_definitions,
             destination_type_is_dict=destination_type is dict,
         )
-        return factory._make_function(source_value_name=source_instance_name, return_value_name=tmp_return_type_name)
+        fn = factory._make_function(source_value_name=source_instance_name, return_value_name=tmp_return_type_name)
+        if compiled_functions is not None and cache_key is not None:
+            compiled_functions[cache_key] = ((field_definitions, destination_type), fn)
+        return fn
 
     @classmethod
     def create_transfer_type_data(
@@ -198,11 +340,13 @@ class TransferFunctionFactory:
         transfer_type: TransferType,
         is_data_field: bool,
         attribute_accessor: Callable[[object, str], Any],
+        compiled_functions: _CompiledFunctionsCache | None = None,
     ) -> Callable[[Any], Any]:
         factory = cls(
             is_data_field=is_data_field,
             nested_as_dict=False,
             attribute_accessor=attribute_accessor,
+            compiled_functions=compiled_functions,
         )
         tmp_return_type_name = factory._create_local_name("tmp_return_type")
         source_value_name = factory._create_local_name("source_value")
@@ -223,12 +367,14 @@ class TransferFunctionFactory:
         is_data_field: bool,
         field_definition: FieldDefinition | None = None,
         attribute_accessor: Callable[[object, str], Any],
+        compiled_functions: _CompiledFunctionsCache | None = None,
     ) -> Callable[[Any], Any]:
         if field_definition and field_definition.is_non_string_collection:
             factory = cls(
                 is_data_field=is_data_field,
                 nested_as_dict=False,
                 attribute_accessor=attribute_accessor,
+                compiled_functions=compiled_functions,
             )
             source_value_name = factory._create_local_name("source_value")
             return_value_name = factory._create_local_name("tmp_return_value")
@@ -246,6 +392,7 @@ class TransferFunctionFactory:
             field_definitions=field_definitions,
             is_data_field=is_data_field,
             attribute_accessor=attribute_accessor,
+            compiled_functions=compiled_functions,
         )
 
     def _create_transfer_data_body_nested(
@@ -263,6 +410,7 @@ class TransferFunctionFactory:
             field_definition=field_definition.inner_types[0],
             field_definitions=field_definitions,
             attribute_accessor=self.attribute_accessor,
+            compiled_functions=self._compiled_functions,
         )
         transfer_func_name = self._add_to_fn_globals("transfer_data", transfer_func)
         if field_definition.is_mapping:
@@ -296,7 +444,7 @@ class TransferFunctionFactory:
                 if "." in source_instance_name:
                     level_1, level_2 = source_instance_name.split(".", 1)
                 else:
-                    level_1, level_2, *_ = self._re_index_access.split(source_instance_name, maxsplit=1)
+                    level_1, level_2, *_ = _RE_INDEX_ACCESS.split(source_instance_name, maxsplit=1)
 
                 new_source_instance_name = self._create_local_name(f"{level_1}_{level_2}")
                 self._add_stmt(f"{new_source_instance_name} = {source_instance_name}")
@@ -373,13 +521,13 @@ class TransferFunctionFactory:
             else:
                 destination_type = transfer_type.nested_field_info.model
 
-            self._create_transfer_instance_data(
+            transfer_instance_fn = self._get_or_create_transfer_instance_fn(
                 field_definitions=transfer_type.nested_field_info.field_definitions,
-                tmp_return_type_name=assignment_target,
-                source_instance_name=source_value_name,
-                destination_type_name=self._add_to_fn_globals("destination_type", destination_type),
-                destination_type_is_dict=destination_type is dict,
+                destination_type=destination_type,
+                nested_as_dict=nested_as_dict,
             )
+            transfer_instance_name = self._add_to_fn_globals("transfer_instance", transfer_instance_fn)
+            self._add_stmt(f"{assignment_target} = {transfer_instance_name}({source_value_name})")
             return
 
         if isinstance(transfer_type, UnionType) and transfer_type.has_nested:
@@ -393,11 +541,7 @@ class TransferFunctionFactory:
         if isinstance(transfer_type, CollectionType):
             origin_name = self._add_to_fn_globals("origin", transfer_type.field_definition.instantiable_origin)
             if transfer_type.has_nested:
-                transfer_type_data_fn = TransferFunctionFactory.create_transfer_type_data(
-                    is_data_field=self.is_data_field,
-                    transfer_type=transfer_type.inner_type,
-                    attribute_accessor=self.attribute_accessor,
-                )
+                transfer_type_data_fn = self._get_or_create_transfer_type_fn(transfer_type.inner_type)
                 transfer_type_data_name = self._add_to_fn_globals("transfer_type_data", transfer_type_data_fn)
                 self._add_stmt(
                     f"{assignment_target} = {origin_name}({transfer_type_data_name}(item) for item in {source_value_name})"
@@ -410,11 +554,7 @@ class TransferFunctionFactory:
         if isinstance(transfer_type, MappingType):
             origin_name = self._add_to_fn_globals("origin", transfer_type.field_definition.instantiable_origin)
             if transfer_type.has_nested:
-                transfer_type_data_fn = TransferFunctionFactory.create_transfer_type_data(
-                    is_data_field=self.is_data_field,
-                    transfer_type=transfer_type.value_type,
-                    attribute_accessor=self.attribute_accessor,
-                )
+                transfer_type_data_fn = self._get_or_create_transfer_type_fn(transfer_type.value_type)
                 transfer_type_data_name = self._add_to_fn_globals("transfer_type_data", transfer_type_data_fn)
                 self._add_stmt(
                     f"{assignment_target} = {origin_name}((key, {transfer_type_data_name}(item)) for key, item in {source_value_name}.items())"
@@ -432,6 +572,25 @@ class TransferFunctionFactory:
         source_value_name: str,
         assignment_target: str,
     ) -> None:
+        simple_types = [inner_type for inner_type in transfer_type.inner_types if isinstance(inner_type, SimpleType)]
+        non_simple_types = [
+            inner_type for inner_type in transfer_type.inner_types if not isinstance(inner_type, SimpleType)
+        ]
+
+        if len(non_simple_types) > 1:
+            # we've got something like 'Union[list[str], dict[str, int]]. Since checking against these goes beyond the
+            # scope of simple 'isinstance' or 'type' checks, we cannot generate code that handles these correctly.
+            # so we give up with an exception
+            raise RuntimeError(
+                "Multiple composite types within unions are not supported. Received: "
+                f"{', '.join(str(t.field_definition.raw) for t in non_simple_types)}"
+            )
+
+        if source_value_name not in self.names:
+            local_source_value_name = self._create_local_name("union_value")
+            self._add_stmt(f"{local_source_value_name} = {source_value_name}")
+            source_value_name = local_source_value_name
+
         def _handle_transfer_instance(simple_type_: SimpleType, conditional_: str) -> None:
             if simple_type_.field_definition.is_none_type:
                 with self._start_block(f"{conditional_} {source_value_name} is None:"):
@@ -455,36 +614,18 @@ class TransferFunctionFactory:
                 )
 
             constraint_type_name = self._add_to_fn_globals("constraint_type", constraint_type)
-            destination_type_name = self._add_to_fn_globals("destination_type", destination_type)
 
             with self._start_block(f"{conditional_} isinstance({source_value_name}, {constraint_type_name}):"):
                 if field_definitions:
-                    self._create_transfer_instance_data(
-                        destination_type_name=destination_type_name,
-                        destination_type_is_dict=destination_type is dict,
+                    transfer_instance_fn = self._get_or_create_transfer_instance_fn(
                         field_definitions=field_definitions,
-                        source_instance_name=source_value_name,
-                        tmp_return_type_name=assignment_target,
+                        destination_type=destination_type,
+                        nested_as_dict=self.nested_as_dict,
                     )
+                    transfer_instance_name = self._add_to_fn_globals("transfer_instance", transfer_instance_fn)
+                    self._add_stmt(f"{assignment_target} = {transfer_instance_name}({source_value_name})")
                 else:
                     self._add_stmt(f"{assignment_target} = {source_value_name}")
-
-        simple_types: list[SimpleType] = []
-        non_simple_types: list[CompositeType] = []
-        for inner_type in transfer_type.inner_types:
-            if isinstance(inner_type, SimpleType):
-                simple_types.append(inner_type)
-            else:
-                non_simple_types.append(inner_type)
-
-        if len(non_simple_types) > 1:
-            # we've got something like 'Union[list[str], dict[str, int]]. Since checking against these goes beyond the
-            # scope of simple 'isinstance' or 'type' checks, we cannot generate code that handles these correctly.
-            # so we give up with an exception
-            raise RuntimeError(
-                "Multiple composite types within unions are not supported. Received: "
-                f"{', '.join(str(t.field_definition.raw) for t in non_simple_types)}"
-            )
 
         # special case: simple + one non-simple
         if len(non_simple_types) == 1 and simple_types:
