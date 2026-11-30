@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Annotated
+from typing import Annotated, Any
 
 import msgspec
 import pytest
 from pytest_codspeed import BenchmarkFixture
 
-from litestar.dto import DataclassDTO, DTOConfig, MsgspecDTO
+from litestar.dto import AbstractDTO, DataclassDTO, DTOConfig, MsgspecDTO
 from litestar.dto._backend import DTOBackend
 from litestar.serialization import encode_json
 from litestar.typing import FieldDefinition
@@ -43,8 +43,10 @@ class StructNode(msgspec.Struct):
     [(DataclassDTO, ListNode), (DataclassDTO, MappingNode), (MsgspecDTO, StructNode)],
     ids=["dataclass-list", "dataclass-mapping", "msgspec-list"],
 )
-def test_recursive_dto_cold_init(benchmark: BenchmarkFixture, depth: int, dto_base: type, model: type) -> None:
-    dto = dto_base[Annotated[model, DTOConfig(max_nested_depth=depth)]]
+def test_recursive_dto_cold_init(
+    benchmark: BenchmarkFixture, depth: int, dto_base: type[AbstractDTO[Any]], model: type
+) -> None:
+    dto = dto_base.__class_getitem__(Annotated[model, DTOConfig(max_nested_depth=depth)])
     field_definition = FieldDefinition.from_annotation(model)
     seen_model_names = DTOBackend._seen_model_names
 

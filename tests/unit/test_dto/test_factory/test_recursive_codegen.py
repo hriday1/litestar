@@ -13,6 +13,7 @@ from litestar.dto.data_structures import DTOFieldDefinition
 from litestar.dto.field import Mark
 from litestar.params import JSONBody
 from litestar.testing import create_test_client
+from litestar.types.protocols import DataclassProtocol
 
 
 @dataclass
@@ -62,7 +63,7 @@ class DCFieldGeneratorRecord:
 class FieldGeneratorDTO(DataclassDTO[DCFieldGeneratorRecord]):
     @classmethod
     def generate_field_definitions(
-        cls, model_type: type[DCFieldGeneratorRecord]
+        cls, model_type: type[DataclassProtocol]
     ) -> Generator[DTOFieldDefinition, None, None]:
         shared_metadata = DTOField()
         for field_definition in super().generate_field_definitions(model_type):
